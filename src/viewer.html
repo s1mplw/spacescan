@@ -1,0 +1,286 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>spacescan 磁盘占用报告</title>
+<style>
+  :root{
+    --bg:#0e1116; --panel:#151a21; --line:#232a34; --fg:#e6edf3; --dim:#8b95a5;
+    --accent:#4da3ff;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%;background:var(--bg);color:var(--fg);
+    font:13px/1.5 "Segoe UI","Microsoft YaHei",system-ui,sans-serif;overflow:hidden}
+  #top{display:flex;align-items:center;gap:12px;padding:10px 14px;
+    background:var(--panel);border-bottom:1px solid var(--line);flex:0 0 auto}
+  #crumb{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+    font-family:Consolas,monospace;color:var(--dim)}
+  #crumb b{color:var(--fg);font-weight:600}
+  #crumb span{cursor:pointer}
+  #crumb span:hover{color:var(--accent)}
+  button{background:#1d242e;color:var(--fg);border:1px solid var(--line);border-radius:5px;
+    padding:5px 10px;cursor:pointer;font-size:12px}
+  button:hover{border-color:var(--accent);color:var(--accent)}
+  input{background:#0b0e13;border:1px solid var(--line);border-radius:5px;color:var(--fg);
+    padding:5px 9px;font-size:12px;outline:none;width:170px}
+  input:focus{border-color:var(--accent)}
+  #stats{display:flex;gap:16px;padding:6px 14px;background:#11161d;border-bottom:1px solid var(--line);
+    font-size:12px;color:var(--dim);flex-wrap:wrap}
+  #stats b{color:var(--fg);font-weight:600}
+  #wrap{position:relative;flex:1;min-height:0}
+  body{display:flex;flex-direction:column}
+  canvas{display:block;width:100%;height:100%}
+  #tip{position:fixed;pointer-events:none;background:#0b0e13ee;border:1px solid var(--line);
+    border-radius:6px;padding:7px 10px;font-size:12px;max-width:520px;display:none;z-index:9;
+    box-shadow:0 8px 24px #0008;white-space:pre-line}
+  #tip .p{color:var(--dim);word-break:break-all}
+  #empty{position:absolute;inset:0;display:none;align-items:center;justify-content:center;
+    color:var(--dim);font-size:14px}
+</style>
+</head>
+<body>
+<div id="top">
+  <button id="up">← 上级</button>
+  <div id="crumb"></div>
+  <input id="filter" placeholder="过滤名称…">
+</div>
+<div id="stats"></div>
+<div id="wrap"><canvas id="cv"></canvas><div id="empty">该目录没有可显示的内容</div></div>
+<div id="tip"></div>
+
+<script>
+const META = __META__;
+const ROOT = __DATA__;
+</script>
+<script>
+(function(){
+  const cv = document.getElementById('cv');
+  const ctx = cv.getContext('2d');
+  const tip = document.getElementById('tip');
+  const wrap = document.getElementById('wrap');
+  const stack = [ROOT];          // 导航栈
+  let rects = [];                // 当前布局矩形
+  let hover = null, selected = null;
+  let filterText = '';
+
+  function fmt(b){
+    if(b === 0) return '0 B';
+    const u = ['B','KB','MB','GB','TB','PB'];
+    let i = 0, f = b;
+    while(f >= 1024 && i < u.length-1){ f /= 1024; i++; }
+    return (i === 0 ? f.toFixed(0) : f.toFixed(2)) + ' ' + u[i];
+  }
+  function cur(){ return stack[stack.length-1]; }
+  function pathOf(nodeIndex){
+    const parts = stack.slice(1).map(n => n.n);
+    return META.root.replace(/\/$/,'') + (parts.length ? '\\' + parts.join('\\') : '');
+  }
+
+  // ---------- squarified treemap ----------
+  function worst(row, scale, side){
+    let sum = 0, max = 0, min = Infinity;
+    for(const it of row){
+      const a = it.size * scale;
+      sum += a; if(a > max) max = a; if(a < min) min = a;
+    }
+    const s2 = sum * sum, side2 = side * side;
+    if(s2 === 0) return Infinity;
+    return Math.max(side2 * max / s2, s2 / (side2 * min));
+  }
+  function layoutRow(row, scale, x, y, w, h){
+    const sum = row.reduce((a,b) => a + b.size, 0) * scale;
+    const out = [];
+    if(w >= h){
+      const cw = h > 0 ? sum / h : 0;
+      let oy = y;
+      for(const it of row){
+        const ch = cw > 0 ? it.size * scale / cw : 0;
+        out.push({node:it.node, x, y:oy, w:cw, h:ch, size:it.size});
+        oy += ch;
+      }
+      return {rects:out, x:x+cw, y, w:w-cw, h};
+    } else {
+      const chh = w > 0 ? sum / w : 0;
+      let ox = x;
+      for(const it of row){
+        const cw = chh > 0 ? it.size * scale / chh : 0;
+        out.push({node:it.node, x:ox, y, w:cw, h:chh, size:it.size});
+        ox += cw;
+      }
+      return {rects:out, x, y:y+chh, w, h:h-chh};
+    }
+  }
+  function squarify(items, x, y, w, h){
+    const total = items.reduce((a,b) => a + b.size, 0);
+    if(total <= 0 || w <= 0 || h <= 0) return [];
+    const scale = (w*h) / total;
+    const out = [];
+    let row = [], rx = x, ry = y, rw = w, rh = h, i = 0;
+    while(i < items.length){
+      const it = items[i];
+      const side = Math.min(rw, rh);
+      if(row.length === 0){ row.push(it); i++; continue; }
+      const curW = worst(row, scale, side);
+      const nxtW = worst(row.concat([it]), scale, side);
+      if(nxtW <= curW && row.length < 60){
+        row.push(it); i++;
+      } else {
+        const r = layoutRow(row, scale, rx, ry, rw, rh);
+        out.push(...r.rects);
+        rx = r.x; ry = r.y; rw = r.w; rh = r.h;
+        row = [];
+      }
+    }
+    if(row.length){
+      const r = layoutRow(row, scale, rx, ry, rw, rh);
+      out.push(...r.rects);
+    }
+    return out;
+  }
+
+  // ---------- 颜色 ----------
+  function color(i, isDir){
+    const hue = (i * 47 + (isDir ? 12 : 0)) % 360;
+    return `hsl(${hue} ${isDir ? 48 : 32}% ${isDir ? 38 : 30}%)`;
+  }
+
+  // ---------- 绘制 ----------
+  function dpr(){ return window.devicePixelRatio || 1; }
+  function resize(){
+    const r = wrap.getBoundingClientRect();
+    cv.width = Math.max(1, Math.floor(r.width * dpr()));
+    cv.height = Math.max(1, Math.floor(r.height * dpr()));
+    draw();
+  }
+  function draw(){
+    const W = cv.width / dpr(), H = cv.height / dpr();
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, W, H);
+    const node = cur();
+    let kids = (node.c || []).filter(k => k.s > 0);
+    if(filterText) kids = kids.filter(k => k.n.toLowerCase().includes(filterText));
+    rects = squarify(
+      kids.map(k => ({node:k, size:k.s})).sort((a,b) => b.size - a.size),
+      0, 0, W, H
+    );
+    document.getElementById('empty').style.display = rects.length ? 'none' : 'flex';
+
+    const total = node.s || 1;
+    rects.forEach((r, i) => {
+      const nd = r.node;
+      ctx.fillStyle = color(i, nd.d === 1);
+      ctx.fillRect(r.x, r.y, r.w, r.h);
+      ctx.strokeStyle = '#0e1116';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(r.x + 0.5, r.y + 0.5, Math.max(0, r.w - 1), Math.max(0, r.h - 1));
+      if(r.w > 64 && r.h > 16){
+        const pct = (nd.s * 100 / total);
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(r.x, r.y, r.w, r.h);
+        ctx.clip();
+        ctx.fillStyle = '#f2f6fb';
+        ctx.font = '600 12px "Segoe UI","Microsoft YaHei",sans-serif';
+        let label = nd.n;
+        while(ctx.measureText(label).width > r.w - 12 && label.length > 3){
+          label = label.slice(0, -2);
+        }
+        ctx.fillText(label, r.x + 6, r.y + 16);
+        if(r.h > 32){
+          ctx.fillStyle = '#c8d2dfcc';
+          ctx.font = '11px Consolas,monospace';
+          ctx.fillText(fmt(nd.s) + (nd.d === 0 ? '  ' + pct.toFixed(1) + '%' : ''), r.x + 6, r.y + 31);
+        }
+        ctx.restore();
+      }
+      if(selected && selected === nd){
+        ctx.strokeStyle = '#4da3ff';
+        ctx.lineWidth = 2;
+        ctx.strokeRect(r.x + 1, r.y + 1, r.w - 2, r.h - 2);
+      }
+    });
+    renderChrome();
+  }
+
+  function renderChrome(){
+    const node = cur();
+    const crumb = document.getElementById('crumb');
+    let html = `<span data-i="0"><b>${META.root}</b></span>`;
+    for(let i = 1; i < stack.length; i++){
+      html += ` \\ <span data-i="${i}">${stack[i].n}</span>`;
+    }
+    crumb.innerHTML = html;
+    crumb.querySelectorAll('span').forEach(el => {
+      el.onclick = () => { stack.length = +el.dataset.i + 1; selected = null; draw(); };
+    });
+    const fileCount = (node.c || []).filter(k => k.d === 0).length;
+    const dirCount = (node.c || []).filter(k => k.d === 1).length;
+    document.getElementById('stats').innerHTML =
+      `<span>当前: <b>${fmt(node.s)}</b></span>` +
+      `<span>占整个扫描 <b>${(node.s * 100 / (META.total || 1)).toFixed(2)}%</b></span>` +
+      `<span>子目录 <b>${dirCount}</b> / 文件 <b>${fileCount}</b></span>` +
+      `<span>整盘: <b>${fmt(META.total)}</b>（逻辑 ${fmt(META.logical)}）</span>` +
+      `<span>文件总数 <b>${META.files.toLocaleString()}</b></span>` +
+      `<span>耗时 <b>${META.secs}s</b></span>` +
+      `<span>拒绝访问 <b>${META.denied}</b> / 取不到压缩大小 <b>${META.locked}</b> / 重解析点跳过 <b>${META.reparse}</b></span>`;
+  }
+
+  // ---------- 交互 ----------
+  function hit(x, y){
+    for(const r of rects){
+      if(x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h) return r;
+    }
+    return null;
+  }
+  cv.addEventListener('mousemove', e => {
+    const b = cv.getBoundingClientRect();
+    const r = hit(e.clientX - b.left, e.clientY - b.top);
+    hover = r;
+    if(r){
+      const nd = r.node;
+      const full = pathOf() + (pathOf().endsWith('\\') ? '' : '\\') + nd.n;
+      tip.style.display = 'block';
+      tip.innerHTML = `<b>${nd.n}</b>\n${fmt(nd.s)}  ·  ${(nd.s*100/(cur().s||1)).toFixed(2)}%\n` +
+        `逻辑 ${fmt(nd.l)}${nd.d === 1 ? '  ·  目录（点击进入）' : ''}\n<span class="p">${full}</span>`;
+      const tx = Math.min(e.clientX + 16, window.innerWidth - 540);
+      const ty = Math.min(e.clientY + 16, window.innerHeight - 90);
+      tip.style.left = tx + 'px';
+      tip.style.top = ty + 'px';
+      cv.style.cursor = nd.d === 1 ? 'pointer' : 'default';
+    } else {
+      tip.style.display = 'none';
+      cv.style.cursor = 'default';
+    }
+  });
+  cv.addEventListener('mouseleave', () => { tip.style.display = 'none'; });
+  cv.addEventListener('click', e => {
+    const b = cv.getBoundingClientRect();
+    const r = hit(e.clientX - b.left, e.clientY - b.top);
+    if(!r) return;
+    if(r.node.d === 1 && r.node.c && r.node.c.length){
+      stack.push(r.node); selected = null; draw();
+    } else {
+      selected = r.node; draw();
+    }
+  });
+  cv.addEventListener('contextmenu', e => {
+    e.preventDefault();
+    if(stack.length > 1){ stack.pop(); selected = null; draw(); }
+  });
+  document.getElementById('up').onclick = () => {
+    if(stack.length > 1){ stack.pop(); selected = null; draw(); }
+  };
+  document.getElementById('filter').oninput = e => {
+    filterText = e.target.value.trim().toLowerCase();
+    draw();
+  };
+  window.addEventListener('keydown', e => {
+    if(e.key === 'Escape' && stack.length > 1){ stack.pop(); selected = null; draw(); }
+  });
+  window.addEventListener('resize', resize);
+  new ResizeObserver(resize).observe(wrap);
+  resize();
+})();
+</script>
+</body>
+</html>
